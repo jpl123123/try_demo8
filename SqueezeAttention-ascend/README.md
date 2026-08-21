@@ -1,4 +1,4 @@
-# SqueezeAttention-ascend v0.3.0
+# SqueezeAttention-ascend v0.3.1
 
 把 [SqueezeAttention](https://github.com/Hsword/SqueezeAttention)（逐层重要性 → KMeans 聚类 →
 逐层 KV 预算 → StreamingLLM 式 sink+recent drop）适配到 **vllm-ascend v0.23.0** 的 monkeypatch
@@ -10,6 +10,11 @@
 → 每层窗口 = sink(start_size) + 尾部 (window − start_size)。
 
 ## 1. 安装
+
+> **v0.3.1（2026-08-21 真机反馈修复，必须重装）**：① 修复"真机上无任何 squeeze 日志"——
+> 两工具同开时默认进入 **compose 模式**（不再静默让位），squeeze 出预算、kvpress 唯一驱逐，
+> 让位时也会打 INFO 原因；② 修复 prefill_len 懒回填（与 kvpress 相同的真机时序问题）；
+> ③ seam hit 计数接入。`pip uninstall SqueezeAttention-ascend kvpress-ascend` 后重装。
 
 ```bash
 cd SqueezeAttention-ascend && pip install .
@@ -56,12 +61,13 @@ vllm serve /softwarePlatform/c00879303/Qwen3.5-27B-w8a8-mtp \
 | `SQZ_ASCEND_DRY_RUN` | 0 | 只算不改写 |
 | `SQZ_ASCEND_POLICY` | 空 | `primary`/`defer`/`compose` |
 
-### 组合模式 compose（与 kvpress 同开）
+### 组合模式 compose（与 kvpress 同开，默认）
 
-`SQZ_ASCEND_POLICY=compose` + `KVPRESS_ASCEND_POLICY=compose`（两个 gate 都 export）：
+两工具同时 export（`kvpress=1` + `squeeze=1`）即默认 compose，无需额外 env：
 squeeze 只做层预算（校准 + 把每层窗口发布到 runner 桥，`compose_deferred_views` 计数），
 **不做物理 drop**；kvpress 按预算做唯一一次驱逐（`compose_budget_used` 计数）。心跳中
 squeeze 仍打 `entered calibration`（预算来源可观测），但不再打 drop 事件。
+显式 `SQZ_ASCEND_POLICY=primary|defer` 可退出 compose 走 owner 让位裁决。
 
 ## 4. 心跳样例
 

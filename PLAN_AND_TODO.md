@@ -137,8 +137,26 @@ kvpress-ascend/  SqueezeAttention-ascend/
 ## 交付后状态
 
 - 两个包目录 `kvpress-ascend/`、`SqueezeAttention-ascend/` 可直接 `pip install .`；
-  env 门控 `export kvpress=1` / `export squeeze=1`；compose 模式（两工具同开、唯一驱逐）需
-  `KVPRESS_ASCEND_POLICY=compose` + `SQZ_ASCEND_POLICY=compose`。
+  env 门控 `export kvpress=1` / `export squeeze=1`；双工具同开默认 compose（squeeze 出预算、
+  kvpress 唯一驱逐），显式 `*_POLICY=primary|defer` 退出 compose。
 - vllm-ascend 源码零改动（本会话未写入任何文件，`find vllm_ascend -newer PLAN_AND_TODO.md` 为空）。
 - 待用户上真机二次验证：按两包 RISK_REGISTER.md 真机核对清单逐项销项（MTP acceptance、KV 显存下降、
   CORE 心跳、精度 A/B、npu-smi / dmesg）。
+
+## v0.3.1 修复轮（2026-08-21 真机反馈，技能 §3.1b 固化）
+
+用户真机日志：`step_events=0 completed=0 skipped=0 hit=0` 永久、KV usage 98.8% 无驱逐、
+squeeze 日志缺失。四类根因与修复（bug-catalog F1-F4）：
+
+- **F1 prefill_len 懒回填**：真机 worker 的 `requests` 镜像在 base `_update_states` 期间才填充，
+  注册时解析 prefill_len=0 且从不回填 → 所有触发 `plen<=0` 短路。修复：每步对 `prefill_len<=0`
+  重解析（runner.requests → `input_batch.num_prompt_tokens`），新增 `skipped_no_prefill_len` 计数。
+- **F2 hit=0**：探针未接线。修复：worker_proxy/input_override/scheduler_reclaim 补 mark_hit。
+- **F3 完成重锚定容量钳制**：PressInput.total_tokens = min(参考长度, 行容量 len(row)×bs)；
+  mid-prefill 后完成压缩按物理行钳制（cache 保持有界）。
+- **F4 双工具默认 compose**：两 gate 同开且无显式 policy → 默认 compose（不再静默让位，
+  让位打 INFO 原因）；compose 检测要求对方 proxy 真实存在（单 proxy 链不 defer）。
+
+回归测试：`test_l1_real_machine_backfill`（两包）、`test_seam_hit_counters`、
+`test_mid_prefill_anchors_then_completion_reanchors`、`test_default_compose_with_mid_prefill`。
+验证：workbench 115/115、沙箱 5/5 PASS、自测 34+22；wheel 0.3.1 安装链路验证通过。

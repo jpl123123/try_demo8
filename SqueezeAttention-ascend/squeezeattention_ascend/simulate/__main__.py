@@ -14,8 +14,10 @@ from pathlib import Path
 
 
 def _clear_env() -> None:
+    # skill §4.4b / bug D5: clear BOTH packages' envs so compose tests cannot
+    # leak kvpress knobs into later squeeze-only tests (and vice versa).
     for key in list(os.environ):
-        if key.startswith("SQZ_ASCEND_") or key == "squeeze":
+        if key.startswith(("SQZ_ASCEND_", "KVPRESS_ASCEND_")) or key in ("squeeze", "kvpress"):
             os.environ.pop(key, None)
 
 

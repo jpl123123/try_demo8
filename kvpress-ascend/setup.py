@@ -28,7 +28,7 @@ class BuildPyWithPth(build_py):
 
 setup(
     name="kvpress-ascend",
-    version="0.3.0",
+    version="0.3.1",
     description=(
         "kvpress (KV-cache compression: SnapKV/StreamingLLM/H2O/PyramidKV/Knorm/"
         "TOVA/DecodingPress) adapted to vllm-ascend v0.23.0 via runtime "

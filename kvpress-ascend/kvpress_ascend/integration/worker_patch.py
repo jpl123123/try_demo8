@@ -163,6 +163,7 @@ class KVPressModelRunner:
     # -- forwarding -----------------------------------------------------------
     def execute_model(self, scheduler_output, intermediate_tensors=None):
         self._step += 1
+        registry.mark_hit("worker_proxy")
         base_called = False
         try:
             if not self.cfg.enabled:
@@ -298,6 +299,14 @@ class KVPressModelRunner:
         return 1
 
     def _prefill_len_for(self, req_id: Any) -> int:
+        """Resolve the prompt length for a request.
+
+        Real-machine order (2026-08-21 feedback): the runner's ``requests``
+        dict is populated by the base ``_update_states`` DURING the first
+        execute — AFTER our registration.  Resolution must therefore fall
+        back to the input-batch ``num_prompt_tokens`` mirror and be
+        re-attempted lazily on later steps (triattention-style backfill).
+        """
         state = self.state_store.get(req_id)
         if state is not None and state.prefill_len > 0:
             return state.prefill_len
@@ -305,11 +314,24 @@ class KVPressModelRunner:
         if isinstance(requests, dict):
             req = requests.get(req_id)
             if req is not None:
-                plen = getattr(req, "prefill_len", None)
-                if plen is None:
-                    plen = getattr(req, "num_prompt_tokens", None)
-                if plen:
-                    return int(plen)
+                for attr in ("prefill_len", "num_prompt_tokens", "num_tokens"):
+                    try:
+                        value = getattr(req, attr, None)
+                        if value:
+                            return int(value)
+                    except Exception:  # noqa: BLE001
+                        continue
+        input_batch = getattr(self.base, "input_batch", None)
+        idx = self._req_id_to_index().get(req_id)
+        if idx is not None:
+            prompt = getattr(input_batch, "num_prompt_tokens", None)
+            if prompt is not None:
+                try:
+                    value = int(prompt[idx])
+                    if value > 0:
+                        return value
+                except Exception:  # noqa: BLE001
+                    pass
         return 0
 
     # -- lifecycle ----------------------------------------------------------------
@@ -373,16 +395,39 @@ class KVPressModelRunner:
             return False
 
     # -- compose mode (skill §2.3d / §5.5): squeeze decides HOW MANY ------------
+    def _squeeze_proxy_present(self) -> bool:
+        """Is a SqueezeModelRunnerProxy in the chain (self or any base)?
+        (Attribute probe — never imports the other package, bug C4.)"""
+        if getattr(self, "_squeeze_ascend_proxy", None) is not None:
+            return True
+        node = self.base
+        seen: set[int] = set()
+        while node is not None and id(node) not in seen:
+            if getattr(node, "_squeeze_ascend_proxy", None) is not None:
+                return True
+            seen.add(id(node))
+            node = getattr(node, "base", None)
+        return False
+
     def _compose_active(self) -> bool:
-        """Pure-env detection (bug D4): both policies == compose and squeeze on."""
-        if self.cfg.policy != "compose":
-            return False
+        """Pure-env detection (bug D4 / F4): both gates on, no explicit
+        primary|defer policy, AND the squeeze proxy is actually installed in
+        this worker's runner chain (workbench spec tests set both gates but
+        construct single-proxy chains — those must NOT defer)."""
         import os
 
-        return (
-            os.environ.get("SQZ_ASCEND_POLICY", "").strip().lower() == "compose"
-            and os.environ.get("squeeze", "0").strip().lower() in {"1", "true", "yes", "on"}
-        )
+        kvpress_policy = (os.environ.get("KVPRESS_ASCEND_POLICY") or "").strip().lower()
+        squeeze_policy = (os.environ.get("SQZ_ASCEND_POLICY") or "").strip().lower()
+        if kvpress_policy in ("primary", "defer") or squeeze_policy in ("primary", "defer"):
+            return False
+        if not self.cfg.enabled:
+            return False
+        squeeze_on = os.environ.get("squeeze", "0").strip().lower() in {
+            "1", "true", "yes", "on",
+        } or os.environ.get("SQZ_ASCEND_ENABLE", "0").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        return squeeze_on and self._squeeze_proxy_present()
 
     def _compose_budget(self, req_id: Any, gid: int) -> int | None:
         """Read the squeeze-published per-group window (runner attribute bridge)."""
@@ -407,6 +452,13 @@ class KVPressModelRunner:
             if state is None or state.finished:
                 continue
             state.last_seen_nct = int(nct_before)
+            # Lazy backfill: prefill_len may only be resolvable after the base
+            # runner's _update_states populated its request mirrors.
+            if state.prefill_len <= 0:
+                state.prefill_len = self._prefill_len_for(req_id)
+                if state.prefill_len <= 0:
+                    registry.bump("skipped_no_prefill_len")
+                    continue
             scheduled = self._num_scheduled(scheduler_output, req_id)
 
             if self._mid_prefill_trigger(state, nct_before, scheduled):
@@ -498,9 +550,15 @@ class KVPressModelRunner:
         gids = sorted(self._compressible_gids(len(tables)))
         groups: list[dict[str, Any]] = []
         total_kept_tokens = 0
-        orig_len = effective_base_before_step(state, nct_before)
-        if orig_len is None:
-            orig_len = int(nct_before)
+        if reason == "prefill":
+            # Completion re-anchor on the FULL prompt length (bug G17: after
+            # mid-prefill anchors the effective length is short, but the row
+            # holds the whole prompt — the press must see the full prompt).
+            orig_len = int(state.prefill_len or nct_before)
+        else:
+            orig_len = effective_base_before_step(state, nct_before)
+            if orig_len is None:
+                orig_len = int(nct_before)
         orig_len = max(1, orig_len)
         kept_all: list[list[int]] = []
         for gid in gids:
@@ -516,18 +574,26 @@ class KVPressModelRunner:
                 bs = 1
             scores = self._layer_scores(req_id, gid, row, bs, orig_len)
             budget = self._compose_budget(req_id, gid)
-            if self._compose_active() and budget is None:
-                # Budget not published yet (install-order race): defer once —
-                # the G20 completion re-check re-triggers next step.
+            if self._compose_active() and budget is None and reason == "prefill":
+                # Completion compression waits one step for the squeeze budget
+                # (install-order race; G20 re-check fires next step).  Mid /
+                # decode anchors proceed with the press's own ratio.
                 registry.bump("compose_wait_budget")
                 continue
             if budget is not None:
                 registry.bump("compose_budget_used")
+            # Physical-capacity clamp: the press input must never exceed what
+            # the row actually holds.  Logical effective length (mid-prefill /
+            # decode) and the completion re-anchor (full prompt) both describe
+            # the coordinate space, NOT the physical row, which only contains
+            # kept + appended tokens (2026-08-21 real-machine fix).
+            row_capacity = len(row) * bs
+            press_tokens = max(1, min(orig_len, row_capacity))
             p = PressInput(
                 req_id=req_id,
                 block_ids=row,
                 block_size=bs,
-                total_tokens=orig_len,
+                total_tokens=press_tokens,
                 prefill_len=int(state.prefill_len or orig_len),
                 scores=scores,
                 layer_idx=0,

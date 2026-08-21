@@ -1,4 +1,4 @@
-# kvpress-ascend v0.3.0
+# kvpress-ascend v0.3.1
 
 把 [kvpress](https://github.com/vLLM-KVPress/kvpress) 的 KV 压缩机制（SnapKV / StreamingLLM /
 H2O / PyramidKV / Knorm / TOVA / DecodingPress）适配到 **vllm-ascend v0.23.0** 的 monkeypatch
@@ -11,6 +11,14 @@ H2O / PyramidKV / Knorm / TOVA / DecodingPress）适配到 **vllm-ascend v0.23.0
 ---
 
 ## 1. 安装（两个包都装，一起生效）
+
+> **v0.3.1（2026-08-21 真机反馈修复，必须重装）**：修复"真机上压缩从不触发"（
+> `step_events=0 completed=0`）——worker 的 `requests` 镜像在 `_update_states` 期间才填充，
+> 注册时解析不到 `prefill_len` 导致永久跳过；现按 triattention 方式**懒回填**
+> （runner.requests → `input_batch.num_prompt_tokens`），并新增 `skipped_no_prefill_len` 计数。
+> 同时：完成时压缩按**物理行容量钳制**重锚定（mid-prefill 后行只含 kept+新增 token）、
+> seam hit 计数接入（`hit=0` 是探针未接线，现已修复）、双工具默认 compose 生效。
+> 旧版本请 `pip uninstall kvpress-ascend SqueezeAttention-ascend` 后重装。
 
 ```bash
 cd kvpress-ascend && pip install .
@@ -72,16 +80,10 @@ vllm serve /softwarePlatform/c00879303/Qwen3.5-27B-w8a8-mtp \
 
 ### 组合模式 compose（两个工具同开，且只驱逐一次）
 
-kvpress 与 SqueezeAttention 同时 export 时，默认只有先装者（kvpress）生效、后者 DEFERRED 让位
-（技能 §5.5）。要让**两个工具同时工作**：squeeze 决定每层保留多少（层维度预算），kvpress 决定
-保留哪些（token 维度选择），**由 kvpress 执行唯一一次物理驱逐**：
-
-```bash
-export kvpress=1  export squeeze=1
-export KVPRESS_ASCEND_POLICY=compose  export SQZ_ASCEND_POLICY=compose
-export KVPRESS_ASCEND_PRESS=SnapKV  export KVPRESS_ASCEND_RATIO=0.5
-export SQZ_ASCEND_INI_SIZE=0.21  export SQZ_ASCEND_KV_CLASS3=0.08
-```
+kvpress 与 SqueezeAttention 同时 export 时（`kvpress=1` + `squeeze=1`），**默认自动进入
+compose 模式**（无需额外 env）：squeeze 决定每层保留多少（层维度预算），kvpress 决定
+保留哪些（token 维度选择），**由 kvpress 执行唯一一次物理驱逐**。只有单工具导出或显式
+`*_POLICY=primary|defer` 时才走 owner 让位裁决。
 
 心跳会看到：squeeze 每请求一行 `entered calibration`（预算），kvpress 每请求一行
 `entered compress()`（选择+驱逐），计数器 `compose_budget_used` / `compose_deferred_views` /

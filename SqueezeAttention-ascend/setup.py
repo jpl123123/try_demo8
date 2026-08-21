@@ -21,7 +21,7 @@ class BuildPyWithPth(build_py):
 
 setup(
     name="SqueezeAttention-ascend",
-    version="0.3.0",
+    version="0.3.1",
     description=(
         "SqueezeAttention (per-layer importance -> KMeans(3) -> per-layer KV "
         "budgets -> streaming sink+recent drop) adapted to vllm-ascend v0.23.0 "

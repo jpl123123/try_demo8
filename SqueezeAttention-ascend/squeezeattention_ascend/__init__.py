@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _APPLIED = False
 _DEFERRED_REASON: str | None = None
@@ -16,6 +16,25 @@ def _truthy(raw: str | None, default: bool = False) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _both_gates_on() -> bool:
+    kvpress_on = _truthy(os.environ.get("kvpress")) or _truthy(
+        os.environ.get("KVPRESS_ASCEND_ENABLE")
+    )
+    return enabled() and kvpress_on
+
+
+def compose_default() -> bool:
+    """Both tools exported and neither policy overrides -> run BOTH in compose
+    mode (real-machine feedback 2026-08-21: silence of the second tool)."""
+    kvpress_policy = (os.environ.get("KVPRESS_ASCEND_POLICY") or "").strip().lower()
+    squeeze_policy = (os.environ.get("SQZ_ASCEND_POLICY") or "").strip().lower()
+    if not _both_gates_on():
+        return False
+    if kvpress_policy in ("primary", "defer") or squeeze_policy in ("primary", "defer"):
+        return False
+    return True
 
 
 def enabled() -> bool:
@@ -33,15 +52,19 @@ def apply() -> bool:
 
     policy = (os.environ.get("SQZ_ASCEND_POLICY") or "").strip().lower()
     owner = os.environ.get("KV_ASCEND_OWNER")
-    compose = (
-        policy == "compose"
-        and os.environ.get("KVPRESS_ASCEND_POLICY", "").strip().lower() == "compose"
-    )
+    compose = compose_default() or policy == "compose"
     if not compose and policy != "primary" and owner is not None and owner != "squeezeattention_ascend":
         _DEFERRED_REASON = (
             f"KV_ASCEND_OWNER={owner!r} is not squeezeattention_ascend; "
-            "SqueezeAttention-ascend defers (use SQZ_ASCEND_POLICY=primary to force)"
+            "SqueezeAttention-ascend defers (export SQZ_ASCEND_POLICY=primary "
+            "to force, or export both tools for compose mode)"
         )
+        try:
+            from squeezeattention_ascend.log import logger
+
+            logger.info("SqueezeAttention-ascend deferred: %s", _DEFERRED_REASON)
+        except Exception:  # noqa: BLE001
+            pass
         return False
     os.environ.setdefault("KV_ASCEND_OWNER", "squeezeattention_ascend")
 

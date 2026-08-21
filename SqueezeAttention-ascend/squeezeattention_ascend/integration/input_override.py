@@ -353,6 +353,9 @@ def _sync_seq_lens_to_runner_buffers(runner, seq_lens_np, num_reqs) -> bool:
 
 def make_patched_prepare_inputs(original_prepare_inputs: Callable[..., Any]) -> Callable[..., Any]:
     def _patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+        from squeezeattention_ascend.registry import registry
+
+        registry.mark_hit("input_override")
         out = original_prepare_inputs(self, scheduler_output, num_scheduled_tokens)
         try:
             if not _active:

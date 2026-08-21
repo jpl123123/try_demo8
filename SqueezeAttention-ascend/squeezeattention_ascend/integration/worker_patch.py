@@ -232,6 +232,7 @@ class SqueezeModelRunnerProxy:
     # -- forwarding -----------------------------------------------------------
     def execute_model(self, scheduler_output, intermediate_tensors=None):
         self._step += 1
+        registry.mark_hit("worker_proxy")
         base_called = False
         try:
             if not self.cfg.enabled:
@@ -379,6 +380,9 @@ class SqueezeModelRunnerProxy:
         return 1
 
     def _prefill_len_for(self, req_id: Any) -> int:
+        """Resolve the prompt length (lazy backfill — real-machine feedback
+        2026-08-21: runner.requests is populated during base _update_states,
+        AFTER our registration; retry from the input-batch mirror)."""
         state = self.state_store.get(req_id)
         if state is not None and state.prefill_len > 0:
             return state.prefill_len
@@ -386,11 +390,24 @@ class SqueezeModelRunnerProxy:
         if isinstance(requests, dict):
             req = requests.get(req_id)
             if req is not None:
-                plen = getattr(req, "prefill_len", None)
-                if plen is None:
-                    plen = getattr(req, "num_prompt_tokens", None)
-                if plen:
-                    return int(plen)
+                for attr in ("prefill_len", "num_prompt_tokens", "num_tokens"):
+                    try:
+                        value = getattr(req, attr, None)
+                        if value:
+                            return int(value)
+                    except Exception:  # noqa: BLE001
+                        continue
+        input_batch = getattr(self.base, "input_batch", None)
+        idx = self._req_id_to_index().get(req_id)
+        if idx is not None:
+            prompt = getattr(input_batch, "num_prompt_tokens", None)
+            if prompt is not None:
+                try:
+                    value = int(prompt[idx])
+                    if value > 0:
+                        return value
+                except Exception:  # noqa: BLE001
+                    pass
         return 0
 
     # -- lifecycle ---------------------------------------------------------------
@@ -449,6 +466,12 @@ class SqueezeModelRunnerProxy:
             if state is None or state.finished:
                 continue
             state.last_seen_nct = int(nct_before)
+            # Lazy backfill (real-machine feedback 2026-08-21).
+            if state.prefill_len <= 0:
+                state.prefill_len = self._prefill_len_for(req_id)
+                if state.prefill_len <= 0:
+                    registry.bump("skipped_no_prefill_len")
+                    continue
             scheduled = self._num_scheduled(scheduler_output, req_id)
 
             if not state.calibrated and self._prefill_complete(
@@ -514,16 +537,38 @@ class SqueezeModelRunnerProxy:
         return -1
 
     # -- compose mode (skill §2.3d / §5.5): we decide HOW MANY, kvpress WHICH ---
+    def _kvpress_proxy_present(self) -> bool:
+        """Is a KVPressModelRunner in the chain (self or any base)?
+        (Attribute probe — never imports the other package, bug C4.)"""
+        if getattr(self, "_kvpress_ascend_proxy", None) is not None:
+            return True
+        node = self.base
+        seen: set[int] = set()
+        while node is not None and id(node) not in seen:
+            if getattr(node, "_kvpress_ascend_proxy", None) is not None:
+                return True
+            seen.add(id(node))
+            node = getattr(node, "base", None)
+        return False
+
     def _compose_active(self) -> bool:
-        """Pure-env detection (bug D4): both policies == compose and kvpress on."""
-        if self.cfg.policy != "compose":
-            return False
+        """Pure-env detection (bug D4 / F4): both gates on, no explicit
+        primary|defer policy, AND the kvpress proxy is actually installed in
+        this worker's runner chain (single-proxy chains must not defer)."""
         import os
 
-        return (
-            os.environ.get("KVPRESS_ASCEND_POLICY", "").strip().lower() == "compose"
-            and os.environ.get("kvpress", "0").strip().lower() in {"1", "true", "yes", "on"}
-        )
+        kvpress_policy = (os.environ.get("KVPRESS_ASCEND_POLICY") or "").strip().lower()
+        squeeze_policy = (os.environ.get("SQZ_ASCEND_POLICY") or "").strip().lower()
+        if kvpress_policy in ("primary", "defer") or squeeze_policy in ("primary", "defer"):
+            return False
+        if not self.cfg.enabled:
+            return False
+        kvpress_on = os.environ.get("kvpress", "0").strip().lower() in {
+            "1", "true", "yes", "on",
+        } or os.environ.get("KVPRESS_ASCEND_ENABLE", "0").strip().lower() in {
+            "1", "true", "yes", "on",
+        }
+        return kvpress_on and self._kvpress_proxy_present()
 
     def _innermost_base(self) -> Any:
         """Walk the nested proxy chain to the real runner (bridge target)."""

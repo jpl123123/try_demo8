@@ -92,6 +92,7 @@ def install() -> bool:
             original_update = Scheduler.update_from_output
 
             def _patched_update(self, scheduler_output, model_runner_output):
+                registry.mark_hit("scheduler_reclaim")
                 result = original_update(self, scheduler_output, model_runner_output)
                 try:
                     events = read_events(model_runner_output, scheduler_output)

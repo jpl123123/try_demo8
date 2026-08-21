@@ -14,8 +14,9 @@ from pathlib import Path
 
 
 def _clear_env() -> None:
+    # skill §4.4b / bug D5: clear BOTH packages' envs (compose cross-test hygiene).
     for key in list(os.environ):
-        if key.startswith("KVPRESS_ASCEND_") or key == "kvpress":
+        if key.startswith(("KVPRESS_ASCEND_", "SQZ_ASCEND_")) or key in ("kvpress", "squeeze"):
             os.environ.pop(key, None)
 
 

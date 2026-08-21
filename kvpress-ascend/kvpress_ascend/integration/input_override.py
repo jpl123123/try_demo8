@@ -312,6 +312,9 @@ def make_patched_prepare_inputs(original_prepare_inputs: Callable[..., Any]) -> 
     """Wrap an UNBOUND ``_prepare_inputs`` (installed on the runner class)."""
 
     def _patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+        from kvpress_ascend.registry import registry
+
+        registry.mark_hit("input_override")
         try:
             out = original_prepare_inputs(self, scheduler_output, num_scheduled_tokens)
             if not _active:

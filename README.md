@@ -26,9 +26,8 @@ export SQZ_ASCEND_INI_SIZE=0.21
 export SQZ_ASCEND_KV_CLASS3=0.08
 export KVPRESS_ASCEND_LOG=1
 export SQZ_ASCEND_LOG=1
-# 两个工具同时生效（squeeze 出预算、kvpress 唯一驱逐）：
-export KVPRESS_ASCEND_POLICY=compose
-export SQZ_ASCEND_POLICY=compose
+# 两个工具同时生效为默认行为（squeeze 出预算、kvpress 唯一驱逐）；
+# 显式 policy 可退出 compose：KVPRESS_ASCEND_POLICY/SQZ_ASCEND_POLICY=primary|defer
 
 vllm serve /softwarePlatform/c00879303/Qwen3.5-27B-w8a8-mtp \
   --served-model-name "qwen3.5" --host 0.0.0.0 --port 8989 \
