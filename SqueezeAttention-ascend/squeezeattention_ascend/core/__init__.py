@@ -1,0 +1,1 @@
+"""SqueezeAttention-ascend core package."""
